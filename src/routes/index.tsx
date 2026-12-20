@@ -1,7 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import jsPDF from "jspdf";
 import { toJpeg } from "html-to-image";
+import { getPetrolPrice } from "@/lib/api/petrol-price.functions";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -13,11 +14,93 @@ export const Route = createFileRoute("/")({
   component: Index,
 });
 
-const RATES: Record<string, number> = {
+const DEFAULT_RATES: Record<string, number> = {
   Petrol: 103.44,
   Diesel: 89.97,
   "XP95 Premium Petrol": 109.12,
 };
+
+const PRICE_STORAGE_KEY = "fuelup_live_rates_v2";
+const DEFAULT_CITY = "navi-mumbai";
+
+type HistoryRate = {
+  date: string;
+  petrol_price: number;
+};
+
+type StoredRates = {
+  city: string;
+  citySlug: string;
+  petrol: number;
+  yesterday: number | null;
+  diesel: number | null;
+  updatedOn: string | null;
+  last10Days: HistoryRate[];
+  fetchedAt: string;
+};
+
+function loadStoredRates(): StoredRates | null {
+  try {
+    const raw = window.localStorage.getItem(PRICE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredRates>;
+    if (
+      typeof parsed.petrol !== "number" ||
+      !Number.isFinite(parsed.petrol) ||
+      parsed.citySlug !== DEFAULT_CITY
+    ) {
+      return null;
+    }
+    return {
+      city: typeof parsed.city === "string" ? parsed.city : "Navi Mumbai",
+      citySlug: parsed.citySlug,
+      petrol: parsed.petrol,
+      yesterday: typeof parsed.yesterday === "number" ? parsed.yesterday : null,
+      diesel: typeof parsed.diesel === "number" ? parsed.diesel : null,
+      updatedOn: typeof parsed.updatedOn === "string" ? parsed.updatedOn : null,
+      last10Days: Array.isArray(parsed.last10Days) ? parsed.last10Days : [],
+      fetchedAt: typeof parsed.fetchedAt === "string" ? parsed.fetchedAt : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function shiftIsoDate(iso: string, deltaDays: number): string | null {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + deltaDays));
+  return d.toISOString().slice(0, 10);
+}
+
+function resolvePetrolPriceForDate(
+  targetDate: string,
+  stored: StoredRates,
+): { price: number; matchedDate: boolean } {
+  if (stored.updatedOn && targetDate === stored.updatedOn) {
+    return { price: stored.petrol, matchedDate: true };
+  }
+  const historyMatch = stored.last10Days.find((entry) => entry.date === targetDate);
+  if (historyMatch) {
+    return { price: historyMatch.petrol_price, matchedDate: true };
+  }
+  if (
+    stored.updatedOn &&
+    stored.yesterday !== null &&
+    targetDate === shiftIsoDate(stored.updatedOn, -1)
+  ) {
+    return { price: stored.yesterday, matchedDate: true };
+  }
+  return { price: stored.petrol, matchedDate: false };
+}
+
+function saveStoredRates(data: StoredRates) {
+  try {
+    window.localStorage.setItem(PRICE_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota / private-mode errors
+  }
+}
 
 function rand(n: number) { return Math.floor(Math.random() * n); }
 function pad(n: number, w: number) { return String(n).padStart(w, "0"); }
@@ -65,16 +148,103 @@ function Index() {
   const [qty, setQty] = useState("4.22");
   const [date, setDate] = useState(todayStr());
   const [time, setTime] = useState(nowTime());
-  const [fuel, setFuel] = useState<keyof typeof RATES>("Petrol");
-  const [rate, setRate] = useState<number>(RATES["Petrol"]);
+  const [rates, setRates] = useState<Record<string, number>>(DEFAULT_RATES);
+  const [storedRates, setStoredRates] = useState<StoredRates | null>(null);
+  const [fuel, setFuel] = useState<string>("Petrol");
+  const [rate, setRate] = useState<string>(DEFAULT_RATES["Petrol"].toFixed(2));
+  const [priceStatus, setPriceStatus] = useState<"idle" | "loading" | "live" | "edited" | "error">("idle");
+  const [liveCity, setLiveCity] = useState<string>("Navi Mumbai");
+  const [dateMatched, setDateMatched] = useState<boolean>(true);
   const [meta, setMeta] = useState<Meta | null>(null);
 
-  // Client-only random meta to avoid hydration mismatch
-  useEffect(() => { setMeta(genMeta(date, time)); }, []);
-  useEffect(() => { setRate(RATES[fuel]); }, [fuel]);
+  function applyStoredRates(stored: StoredRates, targetFuel: string, targetDate: string) {
+    const petrolResult = resolvePetrolPriceForDate(targetDate, stored);
+    const nextRates: Record<string, number> = {
+      ...DEFAULT_RATES,
+      Petrol: petrolResult.price,
+      ...(stored.diesel !== null ? { Diesel: stored.diesel } : {}),
+    };
+    setStoredRates(stored);
+    setRates(nextRates);
+    setLiveCity(stored.city);
+    setDateMatched(targetFuel === "Petrol" ? petrolResult.matchedDate : true);
+    setRate(nextRates[targetFuel].toFixed(2));
+    setPriceStatus("live");
+  }
+
+  async function fetchAndStoreLivePrice() {
+    setPriceStatus("loading");
+    try {
+      const data = await getPetrolPrice({ data: { city: DEFAULT_CITY } });
+      const stored: StoredRates = {
+        city: data.city,
+        citySlug: data.city_slug,
+        petrol: data.petrol.today,
+        yesterday: data.petrol.yesterday,
+        diesel: data.diesel.today,
+        updatedOn: data.updated_on,
+        last10Days: data.last_10_days.map((d) => ({
+          date: d.date,
+          petrol_price: d.petrol_price,
+        })),
+        fetchedAt: data.fetched_at,
+      };
+      saveStoredRates(stored);
+      applyStoredRates(stored, fuel, date);
+    } catch (err) {
+      console.error("Failed to fetch live petrol price:", err);
+      setPriceStatus("error");
+    }
+  }
+
+  // First-time live price fetch / localStorage hydrate
+  useEffect(() => {
+    const stored = loadStoredRates();
+    if (stored) {
+      applyStoredRates(stored, fuel, date);
+    } else {
+      void fetchAndStoreLivePrice();
+    }
+  }, []);
+
+  // Client-only random meta on mount and whenever date changes
+  useEffect(() => {
+    setMeta(genMeta(date, time));
+  }, [date]);
+
+  const handleDateChange = (nextDate: string) => {
+    setDate(nextDate);
+    if (storedRates && fuel === "Petrol" && priceStatus !== "edited") {
+      const petrolResult = resolvePetrolPriceForDate(nextDate, storedRates);
+      setRates((prev) => ({ ...prev, Petrol: petrolResult.price }));
+      setRate(petrolResult.price.toFixed(2));
+      setDateMatched(petrolResult.matchedDate);
+    }
+  };
+
+  const handleFuelChange = (nextFuel: string) => {
+    setFuel(nextFuel);
+    if (storedRates && nextFuel === "Petrol") {
+      const petrolResult = resolvePetrolPriceForDate(date, storedRates);
+      setRates((prev) => ({ ...prev, Petrol: petrolResult.price }));
+      setRate(petrolResult.price.toFixed(2));
+      setDateMatched(petrolResult.matchedDate);
+    } else {
+      setRate(rates[nextFuel].toFixed(2));
+      setDateMatched(true);
+    }
+    if (priceStatus === "edited") {
+      setPriceStatus("live");
+    }
+  };
+
+  const handleRateChange = (val: string) => {
+    setRate(val);
+    setPriceStatus("edited");
+  };
 
   const q = Math.max(0, parseFloat(qty) || 0);
-  const r = Math.max(0, parseFloat(String(rate)) || 0);
+  const r = Math.max(0, parseFloat(rate) || 0);
   const total = Math.round(q * r * 100) / 100;
 
   const billRef = useRef<HTMLDivElement>(null);
@@ -128,10 +298,10 @@ function Index() {
             <Field label="Fuel Type">
               <select
                 value={fuel}
-                onChange={(e) => setFuel(e.target.value as keyof typeof RATES)}
+                onChange={(e) => handleFuelChange(e.target.value)}
                 className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm bg-white"
               >
-                {Object.keys(RATES).map((k) => <option key={k}>{k}</option>)}
+                {Object.keys(rates).map((k) => <option key={k}>{k}</option>)}
               </select>
             </Field>
 
@@ -141,16 +311,40 @@ function Index() {
                   onChange={(e) => setQty(e.target.value)}
                   className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm" />
               </Field>
-              <Field label="Rate (₹/L)">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-700">Rate (₹/L)</label>
+                  <button
+                    type="button"
+                    onClick={() => void fetchAndStoreLivePrice()}
+                    disabled={priceStatus === "loading"}
+                    className="text-[11px] font-medium text-[#E8411A] hover:underline disabled:opacity-50"
+                  >
+                    {priceStatus === "loading" ? "Fetching..." : "Refresh live"}
+                  </button>
+                </div>
                 <input type="number" step="0.01" min="0" value={rate}
-                  onChange={(e) => setRate(parseFloat(e.target.value) || 0)}
+                  onChange={(e) => handleRateChange(e.target.value)}
                   className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm" />
-              </Field>
+                {priceStatus === "live" && (
+                  <p className="text-[11px] text-emerald-600 mt-1">
+                    {dateMatched
+                      ? `Live ${liveCity} rate`
+                      : `Latest ${liveCity} rate (no history for ${date})`}
+                  </p>
+                )}
+                {priceStatus === "edited" && (
+                  <p className="text-[11px] text-slate-500 mt-1">Custom rate (edited)</p>
+                )}
+                {priceStatus === "error" && (
+                  <p className="text-[11px] text-amber-600 mt-1">Using default rate</p>
+                )}
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
               <Field label="Date">
-                <input type="date" value={date} onChange={(e) => setDate(e.target.value)}
+                <input type="date" value={date} onChange={(e) => handleDateChange(e.target.value)}
                   className="w-full rounded-md border border-slate-300 px-3 py-2 text-sm" />
               </Field>
               <Field label="Time">
