@@ -104,6 +104,13 @@ function saveStoredRates(data: StoredRates) {
 
 function rand(n: number) { return Math.floor(Math.random() * n); }
 function pad(n: number, w: number) { return String(n).padStart(w, "0"); }
+function randomVolume() { return (4 + Math.random()).toFixed(2); }
+function randomTime() {
+  const minMinutes = 5 * 60; // 05:00
+  const maxMinutes = 23 * 60 + 30; // 23:30
+  const totalMinutes = minMinutes + rand(maxMinutes - minMinutes + 1);
+  return `${pad(Math.floor(totalMinutes / 60), 2)}:${pad(totalMinutes % 60, 2)}`;
+}
 
 function todayStr() {
   const d = new Date();
@@ -214,6 +221,8 @@ function Index() {
 
   const handleDateChange = (nextDate: string) => {
     setDate(nextDate);
+    setTime(randomTime());
+    setQty(randomVolume());
     if (storedRates && fuel === "Petrol" && priceStatus !== "edited") {
       const petrolResult = resolvePetrolPriceForDate(nextDate, storedRates);
       setRates((prev) => ({ ...prev, Petrol: petrolResult.price }));
